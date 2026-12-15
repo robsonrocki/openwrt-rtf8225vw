@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Askey RTF8225VW -- "Vivo Box" Fibra Wi-Fi 6, GPON ONU on Airoha/EcoNet EN7529 (die EN7523).
+ * OpenWrt board port.
+ *
+ * Silicon nodes (i2c/BOSA, eth, switch, pinctrl, leds, pcie, pon) são adaptados do
+ * its-nd64/econet-42x6 (vGP-42X6V1) -- MESMO SoC EN7523. O que é ESPECÍFICO deste board e
+ * MEDIDO ao vivo (ver PORT-SPEC.md):
+ *   - identidade (model/compatible/MAC)
+ *   - MAPA DE FLASH (offsets reais do /sys/class/mtd) -- DIFERENTE do vgp-42x6v1
+ *   - GPON SN vem do bootenv (asp_gpon_sn), não de bloco "bob" fixo
+ *
+ * TODO (medir no board real por UART/GPIO):
+ *   - GPIOs dos LEDs (PWR/PON/LOS/INET/2.4G/5G) -- os do vgp são MEDIDOS p/ outro board
+ *   - botões (reset/wps)
+ *   - confirmar i2c0 BOSA @0x70 (i2cdetect) e endereços do pon_phy
+ */
+/dts-v1/;
+
+/memreserve/ 0x80000000 0x200000;	/* ATF no início da DRAM, como no en7523-evb */
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/leds/common.h>
+#include <dt-bindings/reset/airoha,en7523-reset.h>
+#include "en7523.dtsi"
+
+/ {
+	model = "Askey RTF8225VW (Vivo)";
+	compatible = "askey,rtf8225vw", "airoha,en7523";
+
+	aliases {
+		serial0 = &uart1;
+		led-boot = &led_power;
+		led-running = &led_power;
+		led-failsafe = &led_power;
+		led-upgrade = &led_power;
+	};
+
+	chosen {
+		bootargs = "console=ttyS0,115200n8 earlycon";
+		stdout-path = "serial0:115200n8";
+		linux,usable-memory-range = <0x80200000 0x1fe00000>;
+	};
+
+	/* 512 MB DDR3 medido (MemTotal 470900 kB). NUNCA usar 0x40000000 do DT stock (errado). */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x20000000>;
+	};
+
+	/* I2C0 -- barramento óptico: BOSA/EN7571 @ 0x70 (confirmar com i2cdetect -y -r 0).
+	 * Nosso BOSA = MENTECH MB374-45-N4-GK-BG-Y35, LD/TIA MACOM, APD OPTO SENSOR. */
+	i2cclock: i2cclock@0 {
+		#clock-cells = <0>;
+		compatible = "fixed-clock";
+		clock-frequency = <20000000>;
+	};
+
+	i2c0: i2c0@1fbf8000 {
+		compatible = "airoha,en7523-i2c";
+		reg = <0x1fbf8000 0x100>;
+		clocks = <&i2cclock>;
+		clock-frequency = <100000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		status = "okay";
+
+		en7571: lddla@70 {
+			compatible = "airoha,en7571";
+			reg = <0x70>;
+			/* calibração BOB: extrair da nossa reservearea/factory e instalar em
+			 * /lib/firmware/airoha/en7571_bob.bin (ver PORT-SPEC + dump mtd14). */
+			firmware-name = "airoha/en7571_bob.bin";
+			#optical-frontend-cells = <0>;
+		};
+	};
+
+	/* Ethernet interno (FE + QDMA + GDMP + GSW MT7530-compat -> 4 LAN GbE).
+	 * Copiado do vgp-42x6v1 (mesmo EN7523, patches 930-42..930-51). */
+	eth: ethernet@1fb50000 {
+		compatible = "airoha,en7523-eth";
+		status = "okay";
+		reg = <0x1fb50000 0x2600>, <0x1fb54000 0x2000>,
+		      <0x1fb56000 0x2000>, <0x1fbf9000 0x1000>;
+		reg-names = "fe", "qdma0", "qdma1", "gdmp";
+		resets = <&scu EN7523_FE_RST>, <&scu EN7523_FE_PDMA_RST>,
+			 <&scu EN7523_FE_QDMA_RST>, <&scu EN7523_DUAL_HSI0_MAC_RST>,
+			 <&scu EN7523_DUAL_HSI1_MAC_RST>, <&scu EN7523_HSI_MAC_RST>,
+			 <&scu EN7523_GDMP_RST>;
+		reset-names = "fe", "pdma", "qdma", "hsi0-mac", "hsi1-mac", "hsi-mac", "gdmp";
+		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>, <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>, <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>, <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>, <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>, <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>;
+		memory-region = <&qdma0_buf>, <&qdma1_buf>;
+		memory-region-names = "qdma0-buf", "qdma1-buf";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		gdm1: ethernet@1 {
+			compatible = "airoha,eth-mac";
+			reg = <1>;
+			phy-mode = "internal";
+			status = "okay";
+			/* MAC do board (bootenv ethaddr=<redacted>). Ideal: nvmem do env. */
+			mac-address = [02 00 00 00 00 00];
+			fixed-link { speed = <10000>; full-duplex; pause; };
+		};
+	};
+
+	switch: switch@1fb58000 {
+		compatible = "airoha,en7523-switch";
+		reg = <0x1fb58000 0x8000>;
+		resets = <&scu EN7523_GSW_RST>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 31 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			gsw_port1: port@1 { reg = <1>; label = "lan1"; phy-mode = "internal"; phy-handle = <&gsw_phy1>; status = "okay"; };
+			gsw_port2: port@2 { reg = <2>; label = "lan2"; phy-mode = "internal"; phy-handle = <&gsw_phy2>; status = "okay"; };
+			gsw_port3: port@3 { reg = <3>; label = "lan3"; phy-mode = "internal"; phy-handle = <&gsw_phy3>; status = "okay"; };
+			gsw_port4: port@4 { reg = <4>; label = "lan4"; phy-mode = "internal"; phy-handle = <&gsw_phy4>; status = "okay"; };
+			port@6 { reg = <6>; ethernet = <&gdm1>; phy-mode = "internal"; fixed-link { speed = <10000>; full-duplex; pause; }; };
+		};
+
+		mdio: mdio {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			gsw_phy1: ethernet-phy@9 { compatible = "ethernet-phy-ieee802.3-c22"; reg = <9>; };
+			gsw_phy2: ethernet-phy@a { compatible = "ethernet-phy-ieee802.3-c22"; reg = <10>; };
+			gsw_phy3: ethernet-phy@b { compatible = "ethernet-phy-ieee802.3-c22"; reg = <11>; };
+			gsw_phy4: ethernet-phy@c { compatible = "ethernet-phy-ieee802.3-c22"; reg = <12>; };
+		};
+	};
+};
+
+/* QDMA ring buffers (estende o reserved-memory do en7523.dtsi). */
+&{/reserved-memory} {
+	qdma0_buf: qdma0-buf@87000000 { no-map; reg = <0x87000000 0x02000000>; };
+	qdma1_buf: qdma1-buf@89000000 { no-map; reg = <0x89000000 0x01000000>; };
+};
+
+/* pinctrl (dropar banks legados, igual vgp-42x6v1) */
+/delete-node/ &gpio0;
+/delete-node/ &gpio1;
+&scu { compatible = "airoha,en7523-scu", "syscon"; };
+
+/ {
+	scu_reg: syscon@1fb00000 {
+		compatible = "airoha,en7523-scu-regs", "syscon";
+		reg = <0x1fb00000 0x1000>;
+	};
+	system-controller@1fbf0200 {
+		compatible = "syscon", "simple-mfd";
+		reg = <0x1fbf0200 0xc0>;
+		en7523_pinctrl: pinctrl {
+			compatible = "airoha,en7523-pinctrl";
+			airoha,chip-scu = <&scu>;
+			interrupt-parent = <&gic>;
+			interrupts = <GIC_SPI 26 IRQ_TYPE_LEVEL_HIGH>;
+			gpio-controller; #gpio-cells = <2>;
+			interrupt-controller; #interrupt-cells = <2>;
+			gpio-ranges = <&en7523_pinctrl 0 12 30>;
+		};
+	};
+
+	/* LEDs: GPIOs do vgp-42x6v1 como PLACEHOLDER -- TODO medir no RTF8225VW real. */
+	leds {
+		compatible = "gpio-leds";
+		led_power: led-power { function = LED_FUNCTION_POWER; color = <LED_COLOR_ID_BLUE>; gpios = <&en7523_pinctrl 27 GPIO_ACTIVE_LOW>; default-state = "on"; };
+		led_pon:   led-pon   { function = "pon";  color = <LED_COLOR_ID_GREEN>; gpios = <&en7523_pinctrl 10 GPIO_ACTIVE_LOW>; };
+		led_los:   led-los   { function = "los";  color = <LED_COLOR_ID_RED>;   gpios = <&en7523_pinctrl 6 GPIO_ACTIVE_LOW>; };
+		led_inet:  led-inet  { function = "inet"; color = <LED_COLOR_ID_BLUE>;  gpios = <&en7523_pinctrl 1 GPIO_ACTIVE_LOW>; };
+	};
+	keys {
+		compatible = "gpio-keys-polled";
+		poll-interval = <100>;
+		key-reset { label = "reset"; linux,code = <KEY_RESTART>; gpios = <&en7523_pinctrl 0 GPIO_ACTIVE_LOW>; };
+		key-wps   { label = "wps";   linux,code = <KEY_WPS_BUTTON>; gpios = <&en7523_pinctrl 7 GPIO_ACTIVE_LOW>; };
+	};
+};
+
+/* Wi-Fi MT7915 ×2 no PCIe (kmod-mt7915e + firmware) */
+&pcie0 { status = "okay"; };
+&pcie1 { status = "okay"; };
+
+/*
+ * NAND -- MAPA MEDIDO do RTF8225VW (/sys/class/mtd, ver PORT-SPEC.md).
+ * NUNCA gravar: bootloader, tclinux (slot A), config, reservearea, gap/BMT.
+ * OpenWrt grava em tclinux_slave (slot B @ 0x28C0000).
+ */
+&nand {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partition@0        { label = "bootloader";   reg = <0x0000000 0x0080000>; read-only; };
+		partition@80000    { label = "romfile";      reg = <0x0080000 0x0040000>; read-only; };
+		partition@c0000    { label = "tclinux";      reg = <0x00C0000 0x2800000>; read-only; };	/* slot A stock */
+
+		partition@28c0000  {								/* slot B -> OpenWrt */
+			label = "tclinux_slave";
+			reg = <0x28C0000 0x2800000>;
+			compatible = "denx,fit";						/* FIT split: kernel/rootfs/rootfs_data */
+		};
+
+		partition@50c0000  { label = "bootenv0";     reg = <0x50C0000 0x0040000>; };		/* U-Boot env (asp_gpon_sn/pw) */
+		partition@5100000  { label = "bootenv1";     reg = <0x5100000 0x0040000>; };
+		partition@5140000  { label = "defcfg";       reg = <0x5140000 0x0400000>; read-only; };
+		partition@5540000  { label = "bakcfg";       reg = <0x5540000 0x0400000>; };
+		partition@5940000  { label = "config";       reg = <0x5940000 0x0400000>; read-only; };
+		partition@5d40000  { label = "status";       reg = <0x5D40000 0x0800000>; };
+		/* GAP/BMT @ 0x6540000 (0x0880000) -- reservado, não declarar/gravar */
+		partition@6dc0000  { label = "reservearea";  reg = <0x6DC0000 0x0240000>; read-only; };	/* calibração/factory */
+		partition@7000000  { label = "coredump";     reg = <0x7000000 0x3C00000>; };
+		partition@ac00000  { label = "persistentscript"; reg = <0xAC00000 0x0400000>; };
+		partition@b000000  { label = "userdata";     reg = <0xB000000 0x3000000>; };		/* ex-"unused" 48MB -> UBI overlay */
+	};
+};
+
+/* PON (gdm2 + xpon + xpon_phy + pon_pcs) -- adaptar do econet-42x6 / econet_xpon.
+ * Mantido por último (referencia &eth). TODO: criar en7523-askey-rtf8225vw-pon.dtsi. */
+/* #include "en7523-askey-rtf8225vw-pon.dtsi" */
